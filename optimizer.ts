@@ -1,4 +1,5 @@
 import { constants as zlibConstants, deflateSync, inflateSync } from 'node:zlib';
+import { deflateOptimal } from './deflate.ts';
 
 const PNG_SIGNATURE = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 const CHANNELS: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
@@ -452,6 +453,10 @@ function buildRepresentations(rgba: Uint8Array, width: number, height: number): 
 
   if (!tooManyColors) {
     const byFreq = Array.from(colorCounts.entries()).sort((a, b) => {
+      const ta = (a[0] & 0xff) === 255 ? 1 : 0;
+      const tb = (b[0] & 0xff) === 255 ? 1 : 0;
+      if (ta !== tb) return ta - tb;
+      if (ta === 0 && (a[0] & 0xff) !== (b[0] & 0xff)) return (a[0] & 0xff) - (b[0] & 0xff);
       if (b[1] !== a[1]) return b[1] - a[1];
       return a[0] - b[0];
     });
@@ -460,8 +465,12 @@ function buildRepresentations(rgba: Uint8Array, width: number, height: number): 
     const byLuma = Array.from(colorCounts.entries()).sort((a, b) => {
       const ka = a[0];
       const kb = b[0];
-      const la = ((ka >>> 24) & 0xff) * 30 + ((ka >>> 16) & 0xff) * 59 + ((ka >>> 8) & 0xff) * 11;
-      const lb = ((kb >>> 24) & 0xff) * 30 + ((kb >>> 16) & 0xff) * 59 + ((kb >>> 8) & 0xff) * 11;
+      const ta = (ka & 0xff) === 255 ? 1 : 0;
+      const tb = (kb & 0xff) === 255 ? 1 : 0;
+      if (ta !== tb) return ta - tb;
+      if (ta === 0 && (ka & 0xff) !== (kb & 0xff)) return (ka & 0xff) - (kb & 0xff);
+      const la = ((ka >>> 24) & 0xff) * 299 + ((ka >>> 16) & 0xff) * 587 + ((ka >>> 8) & 0xff) * 114;
+      const lb = ((kb >>> 24) & 0xff) * 299 + ((kb >>> 16) & 0xff) * 587 + ((kb >>> 8) & 0xff) * 114;
       if (la !== lb) return la - lb;
       return ka - kb;
     });
@@ -523,16 +532,17 @@ export function optimizePng(inputBytes: Uint8Array): Uint8Array {
   let order = 0;
 
   for (const rep of reps) {
+    const screenLevel = rep.bpp === 1 ? 5 : 4;
     for (const mode of filterModes) {
       const raw = applyFilter(rep.samples, width, height, rep.bpp, mode, hist, bigramSeen, stampRef);
       const fastDefault = deflateSync(raw, {
-        level: 5,
+        level: screenLevel,
         memLevel: 8,
         windowBits: 15,
         strategy: zlibConstants.Z_DEFAULT_STRATEGY,
       });
       const fastRle = deflateSync(raw, {
-        level: 5,
+        level: screenLevel,
         memLevel: 8,
         windowBits: 15,
         strategy: zlibConstants.Z_RLE,
@@ -540,7 +550,7 @@ export function optimizePng(inputBytes: Uint8Array): Uint8Array {
       let bestFast = Math.min(fastDefault.length, fastRle.length);
       if (rep.bpp === 1) {
         const fastFiltered = deflateSync(raw, {
-          level: 5,
+          level: screenLevel,
           memLevel: 8,
           windowBits: 15,
           strategy: zlibConstants.Z_FILTERED,
@@ -554,11 +564,45 @@ export function optimizePng(inputBytes: Uint8Array): Uint8Array {
 
   screened.sort((a, b) => (a.screenBytes !== b.screenBytes ? a.screenBytes - b.screenBytes : a.order - b.order));
 
-  const topK = Math.min(4, screened.length);
-  let bestPng: Uint8Array | null = null;
+  // Run deterministic brute-force per-row filtering on the winning representation
+  const topRep = screened[0].rep;
+  const bruteStride = width * topRep.bpp;
+  const bruteRaw = new Uint8Array(height * (bruteStride + 1));
+  const bruteTrials = Array.from({ length: 5 }, (_, t) => {
+    const r = new Uint8Array(bruteStride + 1);
+    r[0] = t;
+    return r;
+  });
+  for (let y = 0; y < height; y++) {
+    const cur = topRep.samples.subarray(y * bruteStride, (y + 1) * bruteStride);
+    const prev = y === 0 ? null : topRep.samples.subarray((y - 1) * bruteStride, y * bruteStride);
+    const at = y * (bruteStride + 1);
+    const before = bruteRaw.subarray(Math.max(0, at - 16384), at);
+    let bestType = 0;
+    let bestLen = Infinity;
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, topRep.bpp, bruteTrials[t].subarray(1));
+      const len = deflateSync(
+        bruteTrials[t],
+        before.length === 0 ? { level: 3, memLevel: 8 } : { level: 3, memLevel: 8, dictionary: before },
+      ).length;
+      if (len < bestLen) {
+        bestLen = len;
+        bestType = t;
+      }
+    }
+    bruteRaw.set(bruteTrials[bestType], at);
+  }
 
-  for (let i = 0; i < topK; i++) {
-    const { rep, raw } = screened[i];
+  const refineList = screened.slice(0, Math.min(4, screened.length));
+  refineList.push({ rep: topRep, raw: bruteRaw, screenBytes: 0, order: order++ });
+
+  let bestPng: Uint8Array | null = null;
+  let bestRep: ColorRepresentation | null = null;
+  let bestRaw: Uint8Array | null = null;
+
+  for (let i = 0; i < refineList.length; i++) {
+    const { rep, raw } = refineList[i];
     for (const strategy of strategies) {
       const compressed = deflateSync(raw, {
         level: 9,
@@ -569,7 +613,17 @@ export function optimizePng(inputBytes: Uint8Array): Uint8Array {
       const candidate = buildPng(width, height, rep.colourType, compressed, rep.plte, rep.trns);
       if (bestPng === null || candidate.length < bestPng.length) {
         bestPng = candidate;
+        bestRep = rep;
+        bestRaw = raw;
       }
+    }
+  }
+
+  if (bestRep !== null && bestRaw !== null) {
+    const optStream = deflateOptimal(bestRaw);
+    const optCandidate = buildPng(width, height, bestRep.colourType, optStream, bestRep.plte, bestRep.trns);
+    if (bestPng === null || optCandidate.length < bestPng.length) {
+      bestPng = optCandidate;
     }
   }
 
